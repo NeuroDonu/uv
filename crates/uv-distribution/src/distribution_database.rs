@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 use tokio::sync::Semaphore;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tracing::{Instrument, info_span, instrument, warn};
+use tracing::{Instrument, debug, info_span, instrument, warn};
 use url::Url;
 
 use uv_cache::{ArchiveId, CacheBucket, CacheEntry, WheelCache};
@@ -211,6 +211,53 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         .await;
                 }
 
+                // If a partial download (.part file) exists from a previous interrupted
+                // attempt, skip streaming and use the resumable download path directly.
+                // Streaming extracts on-the-fly and cannot be resumed.
+                let part_entry =
+                    wheel_entry.with_file(format!("{}.part", wheel.filename.cache_key()));
+
+                if part_entry.path().exists() {
+                    debug!("Found partial download for {dist}; resuming via download path");
+                    let archive = self
+                        .download_wheel(
+                            url,
+                            dist.index(),
+                            &wheel.filename,
+                            extension,
+                            size,
+                            &wheel_entry,
+                            dist,
+                            hashes,
+                        )
+                        .await?;
+
+                    return Ok(LocalWheel {
+                        dist: Dist::Built(dist.clone()),
+                        archive: self
+                            .build_context
+                            .cache()
+                            .archive(&archive.id)
+                            .into_boxed_path(),
+                        hashes: archive.hashes,
+                        filename: wheel.filename.clone(),
+                        cache: CacheInfo::default(),
+                        build: None,
+                    });
+                }
+
+                // Create an empty .part marker before streaming. If the process is
+                // interrupted (e.g., Ctrl+C), the marker survives and the next run
+                // will use the resumable download path instead.
+                if let Some(parent) = part_entry.path().parent() {
+                    fs_err::tokio::create_dir_all(parent)
+                        .await
+                        .map_err(Error::CacheWrite)?;
+                }
+                fs_err::tokio::File::create(part_entry.path())
+                    .await
+                    .map_err(Error::CacheWrite)?;
+
                 // Download and unzip.
                 match self
                     .stream_wheel(
@@ -225,18 +272,23 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     )
                     .await
                 {
-                    Ok(archive) => Ok(LocalWheel {
-                        dist: Dist::Built(dist.clone()),
-                        archive: self
-                            .build_context
-                            .cache()
-                            .archive(&archive.id)
-                            .into_boxed_path(),
-                        hashes: archive.hashes,
-                        filename: wheel.filename.clone(),
-                        cache: CacheInfo::default(),
-                        build: None,
-                    }),
+                    Ok(archive) => {
+                        // Streaming succeeded; remove the .part marker.
+                        let _ = fs_err::tokio::remove_file(part_entry.path()).await;
+
+                        Ok(LocalWheel {
+                            dist: Dist::Built(dist.clone()),
+                            archive: self
+                                .build_context
+                                .cache()
+                                .archive(&archive.id)
+                                .into_boxed_path(),
+                            hashes: archive.hashes,
+                            filename: wheel.filename.clone(),
+                            cache: CacheInfo::default(),
+                            build: None,
+                        })
+                    }
                     Err(Error::Extract(name, err)) => {
                         if err.is_http_streaming_unsupported() {
                             warn!(
@@ -808,6 +860,31 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         // Create an entry for the HTTP cache.
         let http_entry = wheel_entry.with_file(format!("{}.http", filename.cache_key()));
 
+        // Create an entry for the partial download file (used for resume support).
+        let part_path = wheel_entry
+            .with_file(format!("{}.part", filename.cache_key()))
+            .path()
+            .to_path_buf();
+
+        // Attempt to resume a previously interrupted download.
+        if self.client.unmanaged.connectivity() == Connectivity::Online {
+            if let Some(archive) = self
+                .try_resume_download(
+                    &url,
+                    &part_path,
+                    extension,
+                    filename,
+                    size,
+                    wheel_entry,
+                    dist,
+                    hashes,
+                )
+                .await?
+            {
+                return Ok(archive);
+            }
+        }
+
         let query_url = &url.clone();
 
         let download = |response: reqwest::Response| {
@@ -824,13 +901,20 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     .map_err(|err| self.handle_response_errors(err))
                     .into_async_read();
 
-                // Download the wheel to a temporary file.
-                let temp_file = tempfile::tempfile_in(self.build_context.cache().root())
+                // Download the wheel to a partial file (enables resume on interruption).
+                if let Some(parent) = part_path.parent() {
+                    fs_err::tokio::create_dir_all(parent)
+                        .await
+                        .map_err(Error::CacheWrite)?;
+                }
+                let part_file = fs_err::tokio::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&part_path)
+                    .await
                     .map_err(Error::CacheWrite)?;
-                let mut writer = tokio::io::BufWriter::new(fs_err::tokio::File::from_std(
-                    // It's an unnamed file on Linux so that's the best approximation.
-                    fs_err::File::from_parts(temp_file, self.build_context.cache().root()),
-                ));
+                let mut writer = tokio::io::BufWriter::new(part_file);
 
                 match progress {
                     Some((reporter, progress)) => {
@@ -878,7 +962,10 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         }
                     })
                     .await?
-                    .map_err(|err| Error::Extract(filename.to_string(), err))?;
+                    .map_err(|err| {
+                        let _ = fs_err::remove_file(&part_path);
+                        Error::Extract(filename.to_string(), err)
+                    })?;
 
                     HashDigests::empty()
                 } else {
@@ -891,12 +978,18 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                         WheelExtension::Whl => {
                             uv_extract::stream::unzip(query_url, &mut hasher, temp_dir.path())
                                 .await
-                                .map_err(|err| Error::Extract(filename.to_string(), err))?;
+                                .map_err(|err| {
+                                    let _ = fs_err::remove_file(&part_path);
+                                    Error::Extract(filename.to_string(), err)
+                                })?;
                         }
                         WheelExtension::WhlZst => {
                             uv_extract::stream::untar_zst(&mut hasher, temp_dir.path())
                                 .await
-                                .map_err(|err| Error::Extract(filename.to_string(), err))?;
+                                .map_err(|err| {
+                                    let _ = fs_err::remove_file(&part_path);
+                                    Error::Extract(filename.to_string(), err)
+                                })?;
                         }
                     }
 
@@ -913,6 +1006,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                     .persist(temp_dir.keep(), wheel_entry.path())
                     .await
                     .map_err(Error::CacheRead)?;
+
+                // Clean up the partial download file.
+                let _ = fs_err::tokio::remove_file(&part_path).await;
 
                 if let Some((reporter, progress)) = progress {
                     reporter.on_download_complete(dist.name(), progress);
@@ -991,6 +1087,204 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         };
 
         Ok(archive)
+    }
+
+    /// Attempt to resume a partially downloaded wheel using HTTP Range requests.
+    ///
+    /// Returns `Ok(Some(archive))` if resume succeeded, `Ok(None)` if no partial file exists or
+    /// resume is not possible, allowing the caller to fall through to a full download.
+    async fn try_resume_download(
+        &self,
+        url: &DisplaySafeUrl,
+        part_path: &PathBuf,
+        extension: WheelExtension,
+        filename: &WheelFilename,
+        size: Option<u64>,
+        wheel_entry: &CacheEntry,
+        dist: &BuiltDist,
+        hashes: HashPolicy<'_>,
+    ) -> Result<Option<Archive>, Error> {
+        // Check for an existing partial download.
+        let existing_size = match fs_err::tokio::metadata(part_path).await {
+            Ok(metadata) => metadata.len(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::CacheRead(err)),
+        };
+        if existing_size == 0 {
+            return Ok(None);
+        }
+
+        // Send a Range request to resume the download.
+        let response = self
+            .client
+            .unmanaged
+            .uncached_client(url)
+            .get(Url::from(url.clone()))
+            .header("accept-encoding", "identity")
+            .header(reqwest::header::RANGE, format!("bytes={existing_size}-"))
+            .send()
+            .await;
+
+        let Ok(response) = response else {
+            // Network error; delete the partial file and fall through.
+            let _ = fs_err::tokio::remove_file(part_path).await;
+            return Ok(None);
+        };
+
+        let status = response.status();
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            debug!("Resuming download of {} from byte {existing_size}", dist);
+        } else if status.is_success() {
+            debug!("Server did not honor Range request for {dist}; re-downloading");
+        } else {
+            // 416 Range Not Satisfiable or other error; start fresh.
+            let _ = fs_err::tokio::remove_file(part_path).await;
+            return Ok(None);
+        }
+
+        let is_resume = status == reqwest::StatusCode::PARTIAL_CONTENT;
+
+        // Compute total size for progress reporting.
+        let total_size = if is_resume {
+            size.or_else(|| content_length(&response).map(|remaining| existing_size + remaining))
+        } else {
+            size.or_else(|| content_length(&response))
+        };
+
+        let progress = self.reporter.as_ref().map(|reporter| {
+            (
+                reporter,
+                reporter.on_download_start(dist.name(), total_size),
+            )
+        });
+
+        // Report already-downloaded bytes so the progress bar jumps ahead.
+        if is_resume {
+            if let Some((reporter, index)) = &progress {
+                reporter.on_download_progress(*index, existing_size);
+            }
+        }
+
+        // Open the partial file for writing.
+        let part_file = if is_resume {
+            fs_err::tokio::OpenOptions::new()
+                .append(true)
+                .open(part_path)
+                .await
+                .map_err(Error::CacheWrite)?
+        } else {
+            fs_err::tokio::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(part_path)
+                .await
+                .map_err(Error::CacheWrite)?
+        };
+
+        // Stream remaining bytes to the partial file.
+        let reader = response
+            .bytes_stream()
+            .map_err(|err| self.handle_response_errors(err))
+            .into_async_read();
+        let mut writer = tokio::io::BufWriter::new(part_file);
+
+        let copy_result = match progress {
+            Some((reporter, index)) => {
+                let mut reader = ProgressReader::new(reader.compat(), index, &**reporter);
+                tokio::io::copy(&mut reader, &mut writer).await
+            }
+            None => tokio::io::copy(&mut reader.compat(), &mut writer).await,
+        };
+
+        if let Err(err) = copy_result {
+            // Streaming failed; keep the partial file for the next resume attempt.
+            debug!("Resume streaming failed for {dist}: {err}");
+            if let Some((reporter, index)) = progress {
+                reporter.on_download_complete(dist.name(), index);
+            }
+            return Ok(None);
+        }
+
+        drop(writer);
+
+        // Open the completed file for extraction.
+        let file = fs_err::tokio::File::open(part_path)
+            .await
+            .map_err(Error::CacheRead)?;
+
+        // Unzip the wheel to a temporary directory.
+        let temp_dir =
+            tempfile::tempdir_in(self.build_context.cache().root()).map_err(Error::CacheWrite)?;
+
+        let query_url = url.clone();
+
+        let hashes = if hashes.is_none() {
+            let file = file.into_std().await;
+            let result = tokio::task::spawn_blocking({
+                let target = temp_dir.path().to_owned();
+                move || -> Result<(), uv_extract::Error> {
+                    match extension {
+                        WheelExtension::Whl => {
+                            uv_extract::unzip(file, &target)?;
+                        }
+                        WheelExtension::WhlZst => {
+                            uv_extract::stream::untar_zst_file(file, &target)?;
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .await?;
+
+            if let Err(_err) = result {
+                let _ = fs_err::tokio::remove_file(part_path).await;
+                return Ok(None);
+            }
+
+            HashDigests::empty()
+        } else {
+            let algorithms = hashes.algorithms();
+            let mut hashers = algorithms.into_iter().map(Hasher::from).collect::<Vec<_>>();
+            let mut hasher = uv_extract::hash::HashReader::new(file, &mut hashers);
+
+            let extract_result = match extension {
+                WheelExtension::Whl => {
+                    uv_extract::stream::unzip(&query_url, &mut hasher, temp_dir.path()).await
+                }
+                WheelExtension::WhlZst => {
+                    uv_extract::stream::untar_zst(&mut hasher, temp_dir.path()).await
+                }
+            };
+
+            if let Err(_err) = extract_result {
+                let _ = fs_err::tokio::remove_file(part_path).await;
+                return Ok(None);
+            }
+
+            if let Err(_err) = hasher.finish().await {
+                let _ = fs_err::tokio::remove_file(part_path).await;
+                return Ok(None);
+            }
+
+            hashers.into_iter().map(HashDigest::from).collect()
+        };
+
+        // Persist the temporary directory to the directory store.
+        let id = self
+            .build_context
+            .cache()
+            .persist(temp_dir.keep(), wheel_entry.path())
+            .await
+            .map_err(Error::CacheRead)?;
+
+        // Clean up the partial download file.
+        let _ = fs_err::tokio::remove_file(part_path).await;
+
+        if let Some((reporter, index)) = progress {
+            reporter.on_download_complete(dist.name(), index);
+        }
+
+        Ok(Some(Archive::new(id, hashes, filename.clone())))
     }
 
     /// Load a wheel from a local path.
